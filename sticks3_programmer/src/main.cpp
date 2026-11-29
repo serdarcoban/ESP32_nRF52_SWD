@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// StickS3 ile sahada cihaz ayari: bagla -> oku -> dogrula -> (KEY1) 8 saate yaz -> dogrula -> cikar.
+// StickS3 ile sahada cihaz ayari: bagla -> oku -> dogrula -> menu (A: sec, B: sonraki) -> onay -> yaz -> dogrula -> cikar.
+// Menu: "8 saat yaz" (yalniz ayar), "v4 + 8 saat" (firmware + ayar), "ESKI surum" (geri donus).
 // Ekranda yalniz ASCII (Turkce karakter yok; yerlesik font desteklemiyor).
 #include <Arduino.h>
 #include <M5Unified.h>
@@ -9,10 +10,16 @@
 #include "nrf_target.h"
 #include "config_page.h"
 #include "workflow.h"
+#include "fw_flash.h"
+#include "images.h"
 
 // 0 = yalniz oku (ilk deneme icin varsayilan), 1 = yazmaya izin ver (platformio.ini: -DWRITE_ENABLED=1)
 #ifndef WRITE_ENABLED
 #define WRITE_ENABLED 0
+#endif
+// 1 = menude TEST firmware'leri (gozcu / watchdog) da gorunur. YALNIZ yedek cihazlar icin.
+#ifndef TEST_IMAGES
+#define TEST_IMAGES 0
 #endif
 
 // ---------- Yedek: ESP'nin kendi flash'ina (LittleFS) ----------
@@ -45,14 +52,101 @@ class FsBackup : public wf::Backup {
   }
 };
 
+// ---------- Firmware yedegi: seyrek dosya  "NBK1" + (adres u32 + 4096 bayt)* ----------
+static uint32_t crc32_update(uint32_t crc, const uint8_t *d, size_t n) {
+  crc = ~crc;
+  for (size_t i = 0; i < n; i++) {
+    crc ^= d[i];
+    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return ~crc;
+}
+
+class FsStore : public fw::Store {
+ public:
+  bool free_ok() override {
+    size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+    return total > used && (total - used) > 200 * 1024;  // en kotu durumda ~100 KB yedek
+  }
+  bool begin_write(const char *eui) override {
+    LittleFS.mkdir("/bak");
+    for (int k = 0; k < 200; k++) {
+      if (k == 0) snprintf(path_, sizeof path_, "/bak/%s_fw.bin", eui);
+      else snprintf(path_, sizeof path_, "/bak/%s_fw_%d.bin", eui, k + 1);
+      if (!LittleFS.exists(path_)) break;
+    }
+    f_ = LittleFS.open(path_, "w");
+    if (!f_) return false;
+    crc_ = 0;
+    count_ = 0;
+    return put((const uint8_t *)"NBK1", 4);
+  }
+  bool write_page(uint32_t addr, const uint8_t *page) override {
+    uint8_t a[4] = {(uint8_t)addr, (uint8_t)(addr >> 8), (uint8_t)(addr >> 16), (uint8_t)(addr >> 24)};
+    if (!put(a, 4) || !put(page, fw::PAGE)) return false;
+    count_++;
+    return true;
+  }
+  bool end_write() override {
+    f_.flush();
+    f_.close();
+    File g = LittleFS.open(path_, "r");  // geri oku: boyut ve CRC
+    if (!g) return false;
+    if (g.size() != 4 + (size_t)count_ * (4 + fw::PAGE)) { g.close(); return false; }
+    uint8_t buf[256];
+    uint32_t crc = 0;
+    size_t m;
+    while ((m = g.read(buf, sizeof buf)) > 0) crc = crc32_update(crc, buf, m);
+    g.close();
+    return crc == crc_;
+  }
+  bool begin_read() override {
+    f_ = LittleFS.open(path_, "r");
+    if (!f_) return false;
+    uint8_t magic[4];
+    return f_.read(magic, 4) == 4 && memcmp(magic, "NBK1", 4) == 0;
+  }
+  bool next_page(uint32_t &addr, uint8_t *page) override {
+    uint8_t a[4];
+    if (f_.read(a, 4) != 4) return false;
+    addr = a[0] | (a[1] << 8) | (a[2] << 16) | ((uint32_t)a[3] << 24);
+    size_t got = 0;
+    while (got < fw::PAGE) {
+      size_t m = f_.read(page + got, fw::PAGE - got);
+      if (m == 0) return false;
+      got += m;
+    }
+    return true;
+  }
+  void end_read() override { f_.close(); }
+
+ private:
+  bool put(const uint8_t *d, size_t n) {
+    crc_ = crc32_update(crc_, d, n);
+    return f_.write(d, n) == n;
+  }
+  File f_;
+  char path_[72] = "";
+  uint32_t crc_ = 0;
+  uint32_t count_ = 0;
+};
+
 // ---------- Durum ----------
 static uint8_t g_page[cfg::PAGE_SIZE];
 static char g_eui[17];
 static uint32_t g_old_report = 0;
 static Preferences prefs;
 static uint32_t g_done_count = 0;
+static int g_variant = 0;               // 0 = nRF52832, 1 = nRF52810 (_10)
+static fw::AppInfo g_app;               // cihazdaki firmware surumu (0x8000 basligi)
+static cfg::Status g_status = cfg::Status::NEEDS_UPDATE;
 
-enum class State { IDLE, CONFIRM, MESSAGE };
+enum class Act : uint8_t { SET8, V4_SET8, V4_ONLY, ROLLBACK, T_GUARD, T_WDT };
+struct Item { Act act; const char *label; };
+static Item g_items[6];
+static int g_nitems = 0, g_sel = 0;
+
+enum class State { IDLE, MENU, CONFIRM, MESSAGE };
 static State state = State::IDLE;
 
 static void show(uint16_t color, const char *l1, const char *l2 = "", const char *l3 = "",
@@ -84,12 +178,45 @@ static void message(uint16_t color, const char *a, const char *b = "", const cha
   state = State::MESSAGE;
 }
 
-static void log_line(const char *eui, uint32_t from, uint32_t to) {
+static void log_line(const char *eui, const char *what, uint32_t from, uint32_t to) {
   File f = LittleFS.open("/log.csv", "a");
   if (f) {
-    f.printf("%s,%u,%u,%lu\n", eui, (unsigned)from, (unsigned)to, (unsigned long)millis());
+    f.printf("%s,%s,%u,%u,%lu\n", eui, what, (unsigned)from, (unsigned)to, (unsigned long)millis());
     f.close();
   }
+}
+
+// ---------- Menu ----------
+static void build_menu() {
+  g_nitems = 0;
+  g_sel = 0;
+#if WRITE_ENABLED
+  bool needs = (g_status == cfg::Status::NEEDS_UPDATE);
+  if (needs) g_items[g_nitems++] = {Act::SET8, "8 saat yaz"};
+  g_items[g_nitems++] = needs ? Item{Act::V4_SET8, "v4 + 8 saat"} : Item{Act::V4_ONLY, "v4 yukle"};
+  g_items[g_nitems++] = {Act::ROLLBACK, "ESKI surum (1.0)"};
+#if TEST_IMAGES
+  if (g_variant == 0) {
+    g_items[g_nitems++] = {Act::T_GUARD, "TEST gozcu"};
+    g_items[g_nitems++] = {Act::T_WDT, "TEST watchdog"};
+  }
+#endif
+#endif
+}
+
+static void screen_menu() {
+  char l2[24], l3[24];
+  if (g_app.valid) snprintf(l2, sizeof l2, "FW %u.%u.%u rapor:%u", g_app.major, g_app.minor, (unsigned)g_app.rev,
+                            g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report);
+  else snprintf(l2, sizeof l2, "FW yok rapor:%u", g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report);
+  snprintf(l3, sizeof l3, "%d/%d %s", g_sel + 1, g_nitems, g_items[g_sel].label);
+  show(TFT_CYAN, g_eui, l2, l3, "", "A: SEC", "B: sonraki");
+  state = State::MENU;
+}
+
+static void screen_confirm() {
+  show(TFT_YELLOW, "ONAY", g_items[g_sel].label, g_eui, "Kablo+pil takili", "A: EVET, YAZ", "B: iptal");
+  state = State::CONFIRM;
 }
 
 // ---------- Okuma ----------
@@ -109,7 +236,8 @@ static void do_read() {
     message(TFT_RED, "HATA", "Cihaz kilitli", "(APPROTECT)", "Okunamaz");
     return;
   }
-  if (!info.halted || (info.part != 0x52832 && info.part != 0x52810) || info.codepage != 4096) {
+  g_variant = fw::variant_for_part(info.part);
+  if (!info.halted || g_variant < 0 || info.codepage != 4096) {
     char a[24], b[24];
     snprintf(a, sizeof a, "Cip: %X", (unsigned)info.part);
     snprintf(b, sizeof b, "Sayfa: %u", (unsigned)info.codepage);
@@ -122,53 +250,50 @@ static void do_read() {
     message(TFT_RED, "HATA", "Okuma tutarsiz", "Kabloyu kontrol", "edip tekrar dene");
     return;
   }
+  uint8_t hdr[32];
+  g_app = fw::AppInfo();
+  if (t.read(fw::APP_ADDR, hdr, sizeof hdr)) g_app = fw::parse_app_header(hdr);
+
   cfg::eui_hex(g_page, g_eui);
   g_old_report = cfg::report_of(g_page);
-  cfg::Status s = cfg::classify(g_page);
+  g_status = cfg::classify(g_page);
   Serial.printf("ilk 40 bayt:");
   for (size_t i = 0; i < cfg::CONFIG_SIZE; i++) Serial.printf(" %02X", g_page[i]);
   Serial.printf("\n");
-  Serial.printf("EUI %s part=%X hist=%08X report=%08X status=%d\n", g_eui, (unsigned)info.part,
-                (unsigned)cfg::history_of(g_page), (unsigned)g_old_report, (int)s);
+  Serial.printf("EUI %s part=%X fw=%d.%d.%d(valid=%d) hist=%08X report=%08X status=%d\n", g_eui, (unsigned)info.part,
+                g_app.major, g_app.minor, (int)g_app.rev, (int)g_app.valid, (unsigned)cfg::history_of(g_page),
+                (unsigned)g_old_report, (int)g_status);
 
-  switch (s) {
-    case cfg::Status::NEEDS_UPDATE: {
-      // Onay beklerken cihazi DURMUS BIRAKMA: cekirdegi serbest birak, pinleri birak.
-      // Yazma sirasinda yeniden baglanilip tekrar durdurulur ve sayfanin ayni oldugu dogrulanir.
-      t.finish(false);
-      char cur[24];
-      if (g_old_report == cfg::BLANK) snprintf(cur, sizeof cur, "Simdi: bos (1 saat)");
-      else snprintf(cur, sizeof cur, "Simdi: %u saat", (unsigned)g_old_report);
-#if WRITE_ENABLED
-      show(TFT_CYAN, "OKUNDU", g_eui, cur, "A: 8 SAATE YAZ", "B: iptal");
-      state = State::CONFIRM;
-#else
-      {
-        char h[24];
-        if (cfg::history_of(g_page) == cfg::BLANK) snprintf(h, sizeof h, "Kayit: bos (1 sa)");
-        else snprintf(h, sizeof h, "Kayit: %u sn", (unsigned)cfg::history_of(g_page));
-        message(TFT_CYAN, "OKUNDU (salt oku)", g_eui, cur, h, "Yazma kapali");
+  // Her durumda cihazi DURMUS BIRAKMA: cekirdegi serbest birak, pinleri birak.
+  // Yazma sirasinda yeniden baglanilip tekrar durdurulur ve sayfanin ayni oldugu dogrulanir.
+  t.finish(false);
+
+  switch (g_status) {
+    case cfg::Status::NEEDS_UPDATE:
+    case cfg::Status::ALREADY_TARGET: {
+      build_menu();
+      if (g_nitems == 0) {
+        char cur[24], fwl[24];
+        if (g_old_report == cfg::BLANK) snprintf(cur, sizeof cur, "Rapor: bos (1 sa)");
+        else snprintf(cur, sizeof cur, "Rapor: %u saat", (unsigned)g_old_report);
+        if (g_app.valid) snprintf(fwl, sizeof fwl, "FW %u.%u.%u", g_app.major, g_app.minor, (unsigned)g_app.rev);
+        else snprintf(fwl, sizeof fwl, "FW yok/taninmiyor");
+        message(TFT_CYAN, "OKUNDU (salt oku)", g_eui, cur, fwl, "Yazma kapali");
+        return;
       }
-#endif
+      screen_menu();
       return;
     }
-    case cfg::Status::ALREADY_TARGET:
-      t.finish(false);
-      message(TFT_GREEN, "ZATEN 8 SAAT", g_eui, "Yazma gerekmiyor", "Cihazi cikarin");
-      return;
     case cfg::Status::BAD_EUI:
-      t.finish(false);
       message(TFT_RED, "TANINMAYAN CIHAZ", g_eui, "EUI beklenen", "70B3D5158FFF..", "degil");
       return;
     case cfg::Status::BAD_APP_KEY:
-      t.finish(false);
       message(TFT_RED, "AYAR SAYFASI BOS", g_eui, "AppKey gecersiz", "Yazilmadi");
       return;
     default: {
       char a[24], b[24];
       snprintf(a, sizeof a, "hist=%u", (unsigned)cfg::history_of(g_page));
       snprintf(b, sizeof b, "rapor=%u", (unsigned)g_old_report);
-      t.finish(false);
       message(TFT_RED, "BEKLENMEYEN DEGER", g_eui, a, b, "Yazilmadi");
       return;
     }
@@ -176,40 +301,105 @@ static void do_read() {
 }
 
 // ---------- Yazma ----------
-static void do_write() {
-  show(TFT_YELLOW, "YAZILIYOR...", g_eui, "", "CIKARMAYIN!");
-  NrfTarget t;
-  NrfInfo info;
-  FsBackup bak;
-  // Onay beklerken baglanti kopmus olabilir: yeniden baglan ve sayfanin ayni oldugunu dogrula
-  static uint8_t again[cfg::PAGE_SIZE];
-  if (!t.connect(info) || !info.unlocked || !info.halted || !wf::read_page_stable(t, again) ||
-      memcmp(again, g_page, cfg::PAGE_SIZE) != 0) {
-    t.finish(false);
-    message(TFT_RED, "HATA", "Cihaz degisti/", "baglanti koptu", "Yazilmadi");
-    return;
-  }
+// Ayar sayfasi (rapor araligi) yazimi; baglanti acik, cekirdek durmus olmali.
+static void finish_config(NrfTarget &t, FsBackup &bak, const char *what) {
   wf::Result r = wf::apply(t, bak, g_page);
   switch (r) {
-    case wf::Result::OK: {
+    case wf::Result::OK:
       t.finish(true);  // cihaz yeni ayarla yeniden baslar
-      log_line(g_eui, g_old_report, cfg::REPORT_TARGET);
+      log_line(g_eui, what, g_old_report, cfg::REPORT_TARGET);
       g_done_count++;
       prefs.putUInt("done", g_done_count);
-      message(TFT_GREEN, "TAMAM", g_eui, "8 saat yazildi", "ve dogrulandi", "Cihazi cikarin");
+      if (!strcmp(what, "set8")) message(TFT_GREEN, "TAMAM", g_eui, "8 saat yazildi", "ve dogrulandi", "Cihazi cikarin");
+      else message(TFT_GREEN, "TAMAM", g_eui, "v4 + 8 saat yazildi", "ve dogrulandi", "Cihazi cikarin");
       return;
-    }
     case wf::Result::BACKUP_FAILED:
       t.finish(false);
-      message(TFT_RED, "YEDEK ALINAMADI", "Cihaza dokunulmadi", "Yazilmadi");
+      message(TFT_RED, "YEDEK ALINAMADI", "Ayar yazilmadi", "(FW yazildi ise", "cihaz calisir)");
       return;
     case wf::Result::WRITE_FAILED_RESTORED:
       t.finish(true);
-      message(TFT_ORANGE, "YAZMA BASARISIZ", "Eski ayar geri", "yazildi, dogrulandi", "Tekrar dene");
+      message(TFT_ORANGE, "AYAR YAZILAMADI", "Eski ayar geri", "yazildi, dogrulandi", "Tekrar dene");
       return;
     default:
       t.finish(false);
       message(TFT_RED, "KRITIK HATA", g_eui, "Ayar bozuk olabilir", "Cihazi AYIRMA,", "tekrar dene");
+      return;
+  }
+}
+
+static const fw::Images *pick_images(Act act, fw::Images &out) {
+  const img::Blob *boot = g_variant ? &img::boot_10 : &img::boot;
+  const img::Blob *app = nullptr;
+  switch (act) {
+    case Act::V4_SET8:
+    case Act::V4_ONLY: app = g_variant ? &img::v4_10 : &img::v4; break;
+    case Act::ROLLBACK: app = g_variant ? &img::old_10 : &img::old; break;
+#if TEST_IMAGES
+    case Act::T_GUARD: app = (g_variant == 0) ? &img::t_guard : nullptr; break;
+    case Act::T_WDT: app = (g_variant == 0) ? &img::t_wdt : nullptr; break;
+#endif
+    default: break;
+  }
+  if (!app) return nullptr;
+  out = fw::Images{app->name, boot->p, boot->n, app->p, app->n};
+  return &out;
+}
+
+static void do_action(Act act) {
+  show(TFT_YELLOW, "YAZILIYOR...", g_eui, "1-2 dakika surer", "CIKARMAYIN!");
+  NrfTarget t;
+  NrfInfo info;
+  FsBackup bak;
+  // Onay beklerken baglanti kopmus olabilir: yeniden baglan, ayni cihaz oldugunu dogrula
+  static uint8_t again[cfg::PAGE_SIZE];
+  if (!t.connect(info) || !info.unlocked || !info.halted || fw::variant_for_part(info.part) != g_variant ||
+      !wf::read_page_stable(t, again) || memcmp(again, g_page, cfg::PAGE_SIZE) != 0) {
+    t.finish(false);
+    message(TFT_RED, "HATA", "Cihaz degisti/", "baglanti koptu", "Yazilmadi");
+    return;
+  }
+
+  if (act == Act::SET8) {
+    finish_config(t, bak, "set8");
+    return;
+  }
+
+  fw::Images im;
+  if (!pick_images(act, im)) {
+    t.finish(false);
+    message(TFT_RED, "HATA", "Bu cip icin imaj", "yok", "Yazilmadi");
+    return;
+  }
+  FsStore store;
+  fw::Result r = fw::update(t, store, im, g_eui);
+  switch (r) {
+    case fw::Result::OK:
+      if (act == Act::V4_SET8) {
+        finish_config(t, bak, "v4+set8");
+        return;
+      }
+      t.finish(true);  // yeni firmware ile yeniden baslar
+      log_line(g_eui, im.name, 0, 0);
+      g_done_count++;
+      prefs.putUInt("done", g_done_count);
+      message(TFT_GREEN, "TAMAM", g_eui, im.name, "yazildi, dogrulandi", "Cihazi cikarin");
+      return;
+    case fw::Result::STORE_FULL:
+      t.finish(false);
+      message(TFT_RED, "HAFIZA DOLU", "Yedek icin yer yok", "Cihaza dokunulmadi", "/bak temizle");
+      return;
+    case fw::Result::BACKUP_FAILED:
+      t.finish(false);
+      message(TFT_RED, "YEDEK ALINAMADI", "Cihaza dokunulmadi", "Yazilmadi");
+      return;
+    case fw::Result::WRITE_FAILED_RESTORED:
+      t.finish(true);
+      message(TFT_ORANGE, "YAZMA BASARISIZ", "Eski firmware geri", "yazildi, dogrulandi", "Tekrar dene");
+      return;
+    default:
+      t.finish(false);
+      message(TFT_RED, "KRITIK HATA", g_eui, "Firmware bozuk olabilir", "Cihazi AYIRMA,", "tekrar dene");
       return;
   }
 }
@@ -236,9 +426,16 @@ void loop() {
     case State::IDLE:
       if (a) do_read();
       break;
+    case State::MENU:
+      if (a) screen_confirm();
+      else if (b) {
+        g_sel = (g_sel + 1) % g_nitems;
+        screen_menu();
+      }
+      break;
     case State::CONFIRM:
-      if (a) do_write();
-      else if (b) screen_idle();  // iptal: cihaz zaten serbest
+      if (a) do_action(g_items[g_sel].act);
+      else if (b) screen_menu();  // iptal: menuye don, cihaz zaten serbest
       break;
     case State::MESSAGE:
       if (a || b) screen_idle();

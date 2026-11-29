@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Tam firmware yazma: yedekle -> sil -> yaz -> dogrula (basarisizsa yedekten geri yukle).
+// Ayar sayfasina (0x2D000: EUI, AppEUI, AppKey, araliklar) ASLA dokunmaz: silinen/yazilan alan 0x2D000'de biter.
+// Donanimdan bagimsizdir (wf::Target + Store), bilgisayarda sahte cihazla test edilir.
+#pragma once
+#include <functional>
+#include "workflow.h"
+
+namespace fw {
+
+constexpr uint32_t PAGE = 4096;
+constexpr uint32_t BOOT_ADDR = 0x00000;    // MCUboot
+constexpr uint32_t APP_ADDR = 0x08000;     // uygulama imaji (slot 0)
+constexpr uint32_t AREA_END = 0x2D000;     // burasi ve sonrasi (ayar sayfasi) dokunulmaz
+constexpr uint32_t APP_MAX = AREA_END - APP_ADDR;           // 151552 bayt
+constexpr uint32_t APP_MAGIC = 0x96f3b83du;                 // MCUboot imaj basligi
+
+struct Images {
+  const char *name;
+  const uint8_t *boot;
+  size_t boot_len;
+  const uint8_t *app;
+  size_t app_len;
+};
+
+struct AppInfo {
+  bool valid = false;  // MCUboot imaj basligi var mi
+  uint8_t major = 0, minor = 0;
+  uint16_t rev = 0;
+};
+
+inline uint32_t le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+// 0x8000'deki ilk 32 bayttan imaj surumunu okur (MCUboot basligi: magic, ... sürüm 20. bayttan).
+inline AppInfo parse_app_header(const uint8_t *h) {
+  AppInfo a;
+  if (le32(h) != APP_MAGIC) return a;
+  a.valid = true;
+  a.major = h[20];
+  a.minor = h[21];
+  a.rev = (uint16_t)(h[22] | (h[23] << 8));
+  return a;
+}
+
+// 0 = nRF52832, 1 = nRF52810 (_10 derlemeleri), -1 = taninmayan cip
+inline int variant_for_part(uint32_t part) {
+  if (part == 0x52832) return 0;
+  if (part == 0x52810) return 1;
+  return -1;
+}
+
+// Gomulu imajlarin makul olup olmadigi (derleme/kopyalama hatasina karsi).
+inline bool image_ok(const Images &im) {
+  if (!im.boot || !im.app) return false;
+  if (im.boot_len < 1024 || im.boot_len > 0x4000) return false;
+  if (im.app_len < 1024 || im.app_len > APP_MAX) return false;
+  if (!parse_app_header(im.app).valid) return false;
+  // MCUboot'un kendi basligindaki toplam boyut (hdr + img) dosya boyutundan buyuk olamaz
+  uint32_t hdr = im.app[8] | (im.app[9] << 8);
+  uint32_t isz = le32(im.app + 12);
+  if (hdr != 32 || hdr + isz > im.app_len) return false;
+  return true;
+}
+
+// Yedek ortami. Yalniz 0xFF olmayan 4 KB'lik sayfalar saklanir (seyrek dosya).
+class Store {
+ public:
+  virtual ~Store() {}
+  virtual bool free_ok() = 0;                                  // yeterli yer var mi
+  virtual bool begin_write(const char *eui) = 0;               // yeni yedek dosyasi
+  virtual bool write_page(uint32_t addr, const uint8_t *page) = 0;  // 4096 bayt
+  virtual bool end_write() = 0;                                // yaz, kapat, geri oku, dogrula
+  virtual bool begin_read() = 0;                               // son yazilan yedegi ac
+  virtual bool next_page(uint32_t &addr, uint8_t *page) = 0;   // false: bitti
+  virtual void end_read() = 0;
+};
+
+enum class Result : uint8_t {
+  OK,
+  STORE_FULL,              // yedek icin yer yok, cihaza dokunulmadi
+  BACKUP_FAILED,           // yedek alinamadi, cihaza dokunulmadi
+  WRITE_FAILED_RESTORED,   // yazma basarisiz, yedekten geri yuklendi ve dogrulandi
+  WRITE_FAILED_CRITICAL,   // yazma ve geri yukleme basarisiz (cihaz acilmayabilir; yedek dosya duruyor)
+};
+
+inline bool page_blank(const uint8_t *p) {
+  for (uint32_t i = 0; i < PAGE; i += 4)
+    if (le32(p + i) != 0xFFFFFFFFu) return false;
+  return true;
+}
+
+// Bir sayfayi iki kez okuyup ayni oldugunu dogrular.
+inline bool read_stable(wf::Target &t, uint32_t addr, uint8_t *buf) {
+  static uint8_t second[PAGE];
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (!t.read(addr, buf, PAGE)) continue;
+    if (!t.read(addr, second, PAGE)) continue;
+    if (memcmp(buf, second, PAGE) == 0) return true;
+  }
+  return false;
+}
+
+// 0 .. AREA_END arasini (+ ayar sayfasi, bilgi icin) sayfa sayfa yedekler.
+inline bool backup_area(wf::Target &t, Store &s, const char *eui) {
+  static uint8_t page[PAGE];
+  if (!s.begin_write(eui)) return false;
+  for (uint32_t a = 0; a <= AREA_END; a += PAGE) {  // AREA_END dahil: ayar sayfasi da yedege girer
+    if (!read_stable(t, a, page)) return false;
+    if (!page_blank(page) && !s.write_page(a, page)) return false;
+  }
+  return s.end_write();
+}
+
+// data'daki 0xFFFFFFFF olmayan kelime dizilerini yazar (n 4'un kati olmali; cagiran doldurur).
+inline bool write_runs(wf::Target &t, uint32_t addr, const uint8_t *data, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    if (le32(data + i) == 0xFFFFFFFFu) {
+      i += 4;
+      continue;
+    }
+    size_t j = i;
+    while (j < n && le32(data + j) != 0xFFFFFFFFu) j += 4;
+    if (!t.write_words(addr + i, data + i, j - i)) return false;
+    i = j;
+  }
+  return true;
+}
+
+inline bool erase_area(wf::Target &t) {
+  for (uint32_t a = 0; a < AREA_END; a += PAGE)
+    if (!t.erase_page(a)) return false;
+  return true;
+}
+
+// Beklenen icerik: bootloader 0'da, uygulama 0x8000'de, geri kalani 0xFF. Tum alani dogrular.
+inline uint8_t expected_byte(const Images &im, uint32_t a) {
+  if (a >= BOOT_ADDR && a < BOOT_ADDR + im.boot_len) return im.boot[a - BOOT_ADDR];
+  if (a >= APP_ADDR && a < APP_ADDR + im.app_len) return im.app[a - APP_ADDR];
+  return 0xFF;
+}
+
+// Okuma gecici bozulabilir (SWD): bir sayfa tutmazsa 3 kez daha okunur, ancak hepsi tutmazsa hata sayilir.
+inline bool read_equals(wf::Target &t, uint32_t addr, const std::function<bool(const uint8_t *)> &same) {
+  static uint8_t page[PAGE];
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (t.read(addr, page, PAGE) && same(page)) return true;
+  }
+  return false;
+}
+
+inline bool verify_area(wf::Target &t, const Images &im) {
+  for (uint32_t a = 0; a < AREA_END; a += PAGE) {
+    bool ok = read_equals(t, a, [&](const uint8_t *page) {
+      for (uint32_t i = 0; i < PAGE; i++)
+        if (page[i] != expected_byte(im, a + i)) return false;
+      return true;
+    });
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// Geri yukleme: yedekteki sayfalari yazar; ayar sayfasi (>= AREA_END) YAZILMAZ ve silinmez.
+inline bool restore_area(wf::Target &t, Store &s) {
+  static uint8_t page[PAGE];
+  if (!erase_area(t)) return false;
+  if (!s.begin_read()) return false;
+  uint32_t a;
+  bool ok = true;
+  while (ok && s.next_page(a, page)) {
+    if (a >= AREA_END) continue;
+    ok = write_runs(t, a, page, PAGE);
+  }
+  s.end_read();
+  if (!ok) return false;
+  // dogrula: yedekteki her sayfa aynen yerinde, yedekte olmayan sayfalar bos
+  if (!s.begin_read()) return false;
+  static uint8_t seen[AREA_END / PAGE];
+  memset(seen, 0, sizeof seen);
+  while (ok && s.next_page(a, page)) {
+    if (a >= AREA_END) continue;
+    seen[a / PAGE] = 1;
+    ok = read_equals(t, a, [&](const uint8_t *p) { return memcmp(p, page, PAGE) == 0; });
+  }
+  s.end_read();
+  for (uint32_t p = 0; ok && p < AREA_END / PAGE; p++) {
+    if (seen[p]) continue;
+    ok = read_equals(t, p * PAGE, [&](const uint8_t *q) { return page_blank(q); });
+  }
+  return ok;
+}
+
+inline bool program(wf::Target &t, const Images &im) {
+  static uint8_t pad[PAGE];
+  if (!erase_area(t)) return false;
+  // 4 bayta hizala (sondaki kelime icin 0xFF dolgusu)
+  auto write_img = [&](uint32_t base, const uint8_t *d, size_t len) -> bool {
+    size_t whole = len & ~(size_t)3;
+    if (whole && !write_runs(t, base, d, whole)) return false;
+    if (len != whole) {
+      memset(pad, 0xFF, 4);
+      memcpy(pad, d + whole, len - whole);
+      if (!write_runs(t, base + whole, pad, 4)) return false;
+    }
+    return true;
+  };
+  if (!write_img(BOOT_ADDR, im.boot, im.boot_len)) return false;
+  if (!write_img(APP_ADDR, im.app, im.app_len)) return false;
+  return verify_area(t, im);
+}
+
+// Ayar sayfasi onceden dogrulanmis olmali. Basarisizsa yedekten eski firmware geri yazilir.
+inline Result update(wf::Target &t, Store &s, const Images &im, const char *eui) {
+  if (!image_ok(im)) return Result::BACKUP_FAILED;  // gomulu imaj bozuk: cihaza dokunma
+  if (!s.free_ok()) return Result::STORE_FULL;
+  if (!backup_area(t, s, eui)) return Result::BACKUP_FAILED;
+
+  for (int attempt = 0; attempt < 3; attempt++)
+    if (program(t, im)) return Result::OK;
+
+  for (int attempt = 0; attempt < 3; attempt++)
+    if (restore_area(t, s)) return Result::WRITE_FAILED_RESTORED;
+  return Result::WRITE_FAILED_CRITICAL;
+}
+
+}  // namespace fw

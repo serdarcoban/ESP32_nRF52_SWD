@@ -1,0 +1,41 @@
+name: sticks3-programmer
+on:
+  push:
+    paths:
+      - "sticks3_programmer/**"
+      - ".github/workflows/sticks3.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tests (firmware yazma mantigi, sahte cihaz)
+        working-directory: sticks3_programmer/test
+        run: |
+          g++ -std=c++17 -Wall -Wextra -I../src fw_test.cpp -o fw_test
+          ./fw_test ../images
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PlatformIO + esptool
+        run: pip install platformio esptool
+      - name: Build
+        run: pio run -d sticks3_programmer -e sticks3_readonly -e sticks3_write -e sticks3_test
+      - name: Merged images (tarayicidan 0x0 adresine yuklenir)
+        run: |
+          mkdir -p out
+          BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -1)
+          for e in sticks3_readonly sticks3_write sticks3_test; do
+            B=sticks3_programmer/.pio/build/$e
+            python -m esptool --chip esp32s3 merge_bin -o out/$e.merged.bin \
+              0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 $BOOT_APP0 0x10000 $B/firmware.bin
+            cp $B/firmware.bin out/$e.firmware.bin
+          done
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sticks3-programmer
+          path: out/
