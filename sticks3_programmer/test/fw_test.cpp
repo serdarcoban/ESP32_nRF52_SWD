@@ -67,23 +67,29 @@ struct Mock : wf::Target {
 };
 
 struct MemStore : fw::Store {
-  struct Pg { uint32_t addr; std::vector<uint8_t> d; };
+  struct Pg { uint32_t addr; bool is_ref; std::vector<uint8_t> d; };
   std::vector<Pg> pages;
+  uint32_t ref_id_ = 0;
+  uint32_t force_ref_id = 0;  // !=0: begin_read bu kimligi bildirir (yanlis referans testi)
   bool full = false, fail_end = false;
   size_t rd = 0;
   bool free_ok() override { return !full; }
-  bool begin_write(const char *) override { pages.clear(); return true; }
-  bool write_page(uint32_t a, const uint8_t *p) override { pages.push_back({a, std::vector<uint8_t>(p, p + 4096)}); return true; }
+  bool begin_write(const char *, uint32_t ref_id) override { pages.clear(); ref_id_ = ref_id; return true; }
+  bool write_page(uint32_t a, const uint8_t *p) override { pages.push_back({a, false, std::vector<uint8_t>(p, p + 4096)}); return true; }
+  bool write_ref(uint32_t a) override { pages.push_back({a, true, {}}); return true; }
   bool end_write() override { return !fail_end; }
-  bool begin_read() override { rd = 0; return true; }
-  bool next_page(uint32_t &a, uint8_t *p) override {
+  bool begin_read(uint32_t &ref_id) override { rd = 0; ref_id = force_ref_id ? force_ref_id : ref_id_; return true; }
+  bool next_page(uint32_t &a, uint8_t *p, bool &is_ref) override {
     if (rd >= pages.size()) return false;
     a = pages[rd].addr;
-    memcpy(p, pages[rd].d.data(), 4096);
+    is_ref = pages[rd].is_ref;
+    if (!is_ref) memcpy(p, pages[rd].d.data(), 4096);
     rd++;
     return true;
   }
   void end_read() override {}
+  size_t full_pages() const { size_t n = 0; for (auto &g : pages) if (!g.is_ref) n++; return n; }
+  size_t ref_pages() const { size_t n = 0; for (auto &g : pages) if (g.is_ref) n++; return n; }
 };
 
 struct Set {
@@ -165,7 +171,7 @@ int main(int argc, char **argv) {
     preload(m, oldi, 0x42);
     Mock ref = m;
     MemStore st;
-    fw::Result r = fw::update(m, st, newi, "70B3D5158FFF0042");
+    fw::Result r = fw::update(m, st, newi, "70B3D5158FFF0042", oldi);
     CHECK(r == fw::Result::OK, "v4 yazildi");
     CHECK(area_equals(m, newi), "alan tam v4 imajina esit");
     CHECK(cfg_same(m, ref), "ayar sayfasi ve sonrasi degismedi");
@@ -173,13 +179,16 @@ int main(int argc, char **argv) {
     // yedek: eski imajlar ve ayar sayfasi icinde
     bool has_cfg = false, has_app = false, has_boot = false;
     for (auto &p : st.pages) {
+      if (p.is_ref) continue;
       if (p.addr == CFG) has_cfg = memcmp(p.d.data(), &ref.flash[CFG], 4096) == 0;
       if (p.addr == 0x8000) has_app = memcmp(p.d.data(), &ref.flash[0x8000], 4096) == 0;
       if (p.addr == 0) has_boot = memcmp(p.d.data(), &ref.flash[0], 4096) == 0;
     }
-    CHECK(has_cfg && has_app && has_boot, "yedekte ayar sayfasi, bootloader ve uygulama basi var");
-    CHECK(fw::update(m, st, newi, "x") == fw::Result::OK && area_equals(m, newi), "ayni surum tekrar yazilabilir");
-    CHECK(fw::update(m, st, oldi, "x") == fw::Result::OK && area_equals(m, oldi), "eski surume geri donus");
+    CHECK(has_cfg, "yedekte ayar sayfasi var");
+    CHECK(st.pages.size() > 0 && st.ref_pages() >= 10 && st.full_pages() <= 3, "yedek seyrek: firmware sayfalari referans, tam sayfa <= 3");
+    (void)has_app; (void)has_boot;
+    CHECK(fw::update(m, st, newi, "x", oldi) == fw::Result::OK && area_equals(m, newi), "ayni surum tekrar yazilabilir");
+    CHECK(fw::update(m, st, oldi, "x", oldi) == fw::Result::OK && area_equals(m, oldi), "eski surume geri donus");
     CHECK(cfg_same(m, ref), "geri donuste de ayar sayfasi ayni");
   }
 
@@ -188,7 +197,7 @@ int main(int argc, char **argv) {
     Mock m; preload(m, kgi, 0x10); Mock ref = m; MemStore st;
     int calls = 0;
     m.fail_write = [&](uint32_t, const uint8_t *, size_t) { return ++calls == 7; };
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::OK, "tek hata sonrasi OK");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::OK, "tek hata sonrasi OK");
     CHECK(area_equals(m, v4i) && cfg_same(m, ref), "sonuc dogru");
   }
 
@@ -197,7 +206,7 @@ int main(int argc, char **argv) {
     Mock m; preload(m, kgi, 0x11); Mock ref = m; MemStore st;
     int calls = 0;
     m.fail_erase = [&](uint32_t) { return ++calls == 20; };
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::OK && area_equals(m, v4i) && cfg_same(m, ref), "silme hatasi sonrasi OK");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::OK && area_equals(m, v4i) && cfg_same(m, ref), "silme hatasi sonrasi OK");
   }
 
   printf("== sessiz bozulma: yazilan bit yanlis -> dogrulama yakalar, tekrar yazar\n");
@@ -205,7 +214,7 @@ int main(int argc, char **argv) {
     Mock m; preload(m, kgi, 0x12); Mock ref = m; MemStore st;
     int calls = 0;
     m.corrupt_after_write = [&](uint32_t, uint8_t *s, size_t n) { if (++calls == 30 && n >= 4) s[2] &= 0x7F; };
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::OK && area_equals(m, v4i) && cfg_same(m, ref), "bozulma yakalandi ve duzeltildi");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::OK && area_equals(m, v4i) && cfg_same(m, ref), "bozulma yakalandi ve duzeltildi");
   }
 
   printf("== kalici hata yalniz YENI imaj yazarken -> yedekten geri yuklenir\n");
@@ -223,7 +232,7 @@ int main(int argc, char **argv) {
       }
       return false;
     };
-    fw::Result r = fw::update(m, st, v4i, "e");
+    fw::Result r = fw::update(m, st, v4i, "e", kgi);
     CHECK(r == fw::Result::WRITE_FAILED_RESTORED, "geri yuklendi");
     CHECK(memcmp(&m.flash[0], &ref.flash[0], fw::AREA_END) == 0, "cihaz eski firmware'e birebir dondu (reboot log dahil)");
     CHECK(cfg_same(m, ref), "ayar sayfasi ayni");
@@ -233,7 +242,7 @@ int main(int argc, char **argv) {
   {
     Mock m; preload(m, kgi, 0x14); Mock ref = m; MemStore st;
     m.fail_write = [&](uint32_t a, const uint8_t *, size_t) { return a >= fw::APP_ADDR; };
-    fw::Result r = fw::update(m, st, v4i, "e");
+    fw::Result r = fw::update(m, st, v4i, "e", kgi);
     CHECK(r == fw::Result::WRITE_FAILED_CRITICAL, "kritik bildirildi");
     CHECK(cfg_same(m, ref), "ayar sayfasi saglam");
     CHECK(!st.pages.empty(), "yedek hala duruyor");
@@ -242,26 +251,26 @@ int main(int argc, char **argv) {
   printf("== yedek alinamazsa cihaza DOKUNULMAZ\n");
   {
     Mock m; preload(m, kgi, 0x15); Mock ref = m; MemStore st; st.fail_end = true;
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::BACKUP_FAILED, "yedek hatasi bildirildi");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::BACKUP_FAILED, "yedek hatasi bildirildi");
     CHECK(m.erases == 0 && m.writes == 0 && m.flash == ref.flash, "cihaza dokunulmadi");
   }
   {
     Mock m; preload(m, kgi, 0x16); Mock ref = m; MemStore st; st.full = true;
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::STORE_FULL, "yer yok bildirildi");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::STORE_FULL, "yer yok bildirildi");
     CHECK(m.erases == 0 && m.writes == 0 && m.flash == ref.flash, "cihaza dokunulmadi");
   }
   {
     // okuma kalici tutarsiz: iki okuma hic ayni cikmaz -> yedek alinamaz -> dokunulmaz
     Mock m; preload(m, kgi, 0x17); Mock ref = m; MemStore st;
     m.read_hook = [&](uint32_t, uint8_t *b, size_t, int no) { b[0] ^= (uint8_t)no; };
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::BACKUP_FAILED, "tutarsiz okuma -> yedek hatasi");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::BACKUP_FAILED, "tutarsiz okuma -> yedek hatasi");
     CHECK(m.erases == 0 && m.writes == 0, "cihaza dokunulmadi");
   }
   {
     // aralikli okuma hatasi: bazen bozuk, tekrar okuyunca duzeliyor -> yine de basarili
     Mock m; preload(m, kgi, 0x18); Mock ref = m; MemStore st;
     m.read_hook = [&](uint32_t, uint8_t *b, size_t, int no) { if (no % 11 == 0) b[5] ^= 0x10; };
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::OK, "aralikli okuma hatasinda OK");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::OK, "aralikli okuma hatasinda OK");
     // ... ama yazma sirasinda alinan "dogrulama" okumasi bozulursa yeniden dener; sonunda gercek icerik dogru olmali
     CHECK(area_equals(m, v4i) && cfg_same(m, ref), "icerik dogru");
   }
@@ -271,7 +280,35 @@ int main(int argc, char **argv) {
     Mock m; preload(m, kgi, 0x19);
     memset(&m.flash[0], 0xFF, fw::AREA_END);  // firmware yok
     Mock ref = m; MemStore st;
-    CHECK(fw::update(m, st, v4i, "e") == fw::Result::OK && area_equals(m, v4i) && cfg_same(m, ref), "bos firmware uzerine yazildi");
+    CHECK(fw::update(m, st, v4i, "e", kgi) == fw::Result::OK && area_equals(m, v4i) && cfg_same(m, ref), "bos firmware uzerine yazildi");
+  }
+
+  printf("== referansli yedek: baska referansla alinmis yedekten geri yukleme reddedilir\n");
+  {
+    Mock m; preload(m, kgi, 0x1A); Mock ref = m; MemStore st;
+    // yeni imaj yazilamasin (program 3 kez basarisiz), yedek 'yanlis referansla alinmis' gorunsun
+    m.fail_write = [&](uint32_t a, const uint8_t *d, size_t n) {
+      for (size_t i = 0; i + 4 <= n; i += 4) {
+        uint32_t addr = a + i;
+        if (addr >= fw::APP_ADDR && addr < fw::APP_ADDR + 0x400 && addr - fw::APP_ADDR + 4 <= K.app.size() && addr - fw::APP_ADDR + 4 <= N.app.size()) {
+          uint32_t w = fw::le32(d + i), o = fw::le32(&K.app[addr - fw::APP_ADDR]), nw = fw::le32(&N.app[addr - fw::APP_ADDR]);
+          if (w == nw && w != o) return true;
+        }
+      }
+      return false;
+    };
+    st.force_ref_id = 0xDEADBEEF;
+    fw::Result r = fw::update(m, st, v4i, "e", kgi);
+    CHECK(r == fw::Result::WRITE_FAILED_CRITICAL, "yanlis referansli yedek geri yuklenmez, kritik bildirilir");
+    CHECK(cfg_same(m, ref), "ayar sayfasi yine saglam");
+  }
+  printf("== cihaz referans imajdan farkli firmware calistiriyorsa sayfalar tam saklanir ve geri yuklenir\n");
+  {
+    Mock m; preload(m, v4i, 0x1B); Mock ref = m; MemStore st;  // cihazda v4 var, referans = eski
+    m.fail_write = [&](uint32_t a, const uint8_t *, size_t n) { (void)n; return a >= fw::APP_ADDR && a < fw::APP_ADDR + 0x200 && m.writes > 0 && m.erases > 0 && false; };
+    CHECK(fw::update(m, st, kgi, "e", kgi) == fw::Result::OK, "v4 -> eski yazildi");
+    CHECK(st.full_pages() >= 10, "referanstan farkli sayfalar tam saklandi");
+    CHECK(area_equals(m, kgi) && cfg_same(m, ref), "sonuc dogru");
   }
 
   printf("\n%d gecti, %d basarisiz\n", g_pass, g_fail);

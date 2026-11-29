@@ -52,23 +52,15 @@ class FsBackup : public wf::Backup {
   }
 };
 
-// ---------- Firmware yedegi: seyrek dosya  "NBK1" + (adres u32 + 4096 bayt)* ----------
-static uint32_t crc32_update(uint32_t crc, const uint8_t *d, size_t n) {
-  crc = ~crc;
-  for (size_t i = 0; i < n; i++) {
-    crc ^= d[i];
-    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-  }
-  return ~crc;
-}
-
+// ---------- Firmware yedegi: seyrek dosya ----------
+// "NBK2" + ref_id(u32) + { adres(u32) [+ 4096 bayt] }*   adresin en ust biti = "referans imajla ayni, veri yok"
 class FsStore : public fw::Store {
  public:
   bool free_ok() override {
     size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
-    return total > used && (total - used) > 200 * 1024;  // en kotu durumda ~100 KB yedek
+    return total > used && (total - used) > 64 * 1024;  // tipik yedek ~8 KB, en kotu ~100 KB
   }
-  bool begin_write(const char *eui) override {
+  bool begin_write(const char *eui, uint32_t ref_id) override {
     LittleFS.mkdir("/bak");
     for (int k = 0; k < 200; k++) {
       if (k == 0) snprintf(path_, sizeof path_, "/bak/%s_fw.bin", eui);
@@ -78,38 +70,39 @@ class FsStore : public fw::Store {
     f_ = LittleFS.open(path_, "w");
     if (!f_) return false;
     crc_ = 0;
-    count_ = 0;
-    return put((const uint8_t *)"NBK1", 4);
+    bytes_ = 0;
+    return put((const uint8_t *)"NBK2", 4) && put32(ref_id);
   }
-  bool write_page(uint32_t addr, const uint8_t *page) override {
-    uint8_t a[4] = {(uint8_t)addr, (uint8_t)(addr >> 8), (uint8_t)(addr >> 16), (uint8_t)(addr >> 24)};
-    if (!put(a, 4) || !put(page, fw::PAGE)) return false;
-    count_++;
-    return true;
-  }
+  bool write_page(uint32_t addr, const uint8_t *page) override { return put32(addr) && put(page, fw::PAGE); }
+  bool write_ref(uint32_t addr) override { return put32(addr | 0x80000000u); }
   bool end_write() override {
     f_.flush();
     f_.close();
     File g = LittleFS.open(path_, "r");  // geri oku: boyut ve CRC
     if (!g) return false;
-    if (g.size() != 4 + (size_t)count_ * (4 + fw::PAGE)) { g.close(); return false; }
+    if (g.size() != bytes_) { g.close(); return false; }
     uint8_t buf[256];
     uint32_t crc = 0;
     size_t m;
-    while ((m = g.read(buf, sizeof buf)) > 0) crc = crc32_update(crc, buf, m);
+    while ((m = g.read(buf, sizeof buf)) > 0) crc = fw::crc32_update(crc, buf, m);
     g.close();
     return crc == crc_;
   }
-  bool begin_read() override {
+  bool begin_read(uint32_t &ref_id) override {
     f_ = LittleFS.open(path_, "r");
     if (!f_) return false;
-    uint8_t magic[4];
-    return f_.read(magic, 4) == 4 && memcmp(magic, "NBK1", 4) == 0;
+    uint8_t h[8];
+    if (f_.read(h, 8) != 8 || memcmp(h, "NBK2", 4) != 0) { f_.close(); return false; }
+    ref_id = h[4] | (h[5] << 8) | (h[6] << 16) | ((uint32_t)h[7] << 24);
+    return true;
   }
-  bool next_page(uint32_t &addr, uint8_t *page) override {
+  bool next_page(uint32_t &addr, uint8_t *page, bool &is_ref) override {
     uint8_t a[4];
     if (f_.read(a, 4) != 4) return false;
-    addr = a[0] | (a[1] << 8) | (a[2] << 16) | ((uint32_t)a[3] << 24);
+    uint32_t v = a[0] | (a[1] << 8) | (a[2] << 16) | ((uint32_t)a[3] << 24);
+    is_ref = (v & 0x80000000u) != 0;
+    addr = v & 0x7FFFFFFFu;
+    if (is_ref) return true;
     size_t got = 0;
     while (got < fw::PAGE) {
       size_t m = f_.read(page + got, fw::PAGE - got);
@@ -122,13 +115,18 @@ class FsStore : public fw::Store {
 
  private:
   bool put(const uint8_t *d, size_t n) {
-    crc_ = crc32_update(crc_, d, n);
+    crc_ = fw::crc32_update(crc_, d, n);
+    bytes_ += n;
     return f_.write(d, n) == n;
+  }
+  bool put32(uint32_t v) {
+    uint8_t a[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    return put(a, 4);
   }
   File f_;
   char path_[72] = "";
   uint32_t crc_ = 0;
-  uint32_t count_ = 0;
+  size_t bytes_ = 0;
 };
 
 // ---------- Durum ----------
@@ -380,7 +378,11 @@ static void do_action(Act act) {
     return;
   }
   FsStore store;
-  fw::Result r = fw::update(t, store, im, g_eui);
+  // Referans: cihazda beklenen eski firmware (yedekte yer tasarrufu icin, aynen eski imaj)
+  fw::Images ref{g_variant ? img::old_10.name : img::old.name, g_variant ? img::boot_10.p : img::boot.p,
+                 g_variant ? img::boot_10.n : img::boot.n, g_variant ? img::old_10.p : img::old.p,
+                 g_variant ? img::old_10.n : img::old.n};
+  fw::Result r = fw::update(t, store, im, g_eui, ref);
   switch (r) {
     case fw::Result::OK:
       if (act == Act::V4_SET8) {
