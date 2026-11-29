@@ -138,13 +138,3 @@ bool NrfTarget::write_words(uint32_t addr, const uint8_t *data, size_t n) {
   bool off = mem_write32(NVMC_CONFIG, 0) && nvmc_wait_ready(100);
   return ok && off;
 }
-
-bool NrfTarget::peek32(uint32_t addr, uint32_t &v) {
-  AP_Write(AP_CSW, CSW_32BIT_SINGLE);
-  return mem_read32(addr, v);
-}
-
-bool NrfTarget::poke32(uint32_t addr, uint32_t v) {
-  AP_Write(AP_CSW, CSW_32BIT_SINGLE);
-  return mem_write32(addr, v);
-}
