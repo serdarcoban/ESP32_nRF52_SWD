@@ -15,6 +15,8 @@ Eski `ESP32_nRF52_SWD` aracından (Aaron Christophel, GPL-3.0) SWD sürücüsü 
    * `8 saat yaz`: yalnızca ayar sayfasındaki `report_interval`.
    * `YENI v4 + 8 saat`: firmware v4'ü (imaj 1.4.0) yazar, sonra 8 saati yazar. Ayar sayfasına (EUI, AppKey) dokunmaz.
    * `ESKI v3 surum`: bilinen çalışan firmware'e (Daniel dist_9, imaj başlığında 1.0.0, payload v3) geri döner.
+   * `SAYAC SIFIRLA` (yalnızca cihazda v4 varsa): darbe sayacını sıfırlar. Araç cihazın `GPREGRET` yazmacına istek yazar,
+     v4 açılışta bunu görüp sayacı sıfırlar (pil takarken SW3'e basmakla aynı etki) ve isteği siler; araç bunu geri okuyarak doğrular.
    * Test sürümünde ek olarak `TEST gozcu` ve `TEST watchdog` (yalnızca yedek cihazlar!).
 4. Onay ekranında **A**: evet, **B**: iptal.
 5. Yazma + geri okuma doğrulaması başarılıysa "TAMAM" yazar, cihaz yeni firmware ile yeniden başlar. Cihazı çıkarın.

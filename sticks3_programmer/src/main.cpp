@@ -139,7 +139,7 @@ static int g_variant = 0;               // 0 = nRF52832, 1 = nRF52810 (_10)
 static fw::AppInfo g_app;               // cihazdaki firmware surumu (0x8000 basligi)
 static cfg::Status g_status = cfg::Status::NEEDS_UPDATE;
 
-enum class Act : uint8_t { SET8, V4_SET8, V4_ONLY, ROLLBACK, T_GUARD, T_WDT };
+enum class Act : uint8_t { SET8, V4_SET8, V4_ONLY, ROLLBACK, COUNTER0, T_GUARD, T_WDT };
 struct Item { Act act; const char *label; };
 static Item g_items[6];
 static int g_nitems = 0, g_sel = 0;
@@ -193,6 +193,8 @@ static void build_menu() {
   if (needs) g_items[g_nitems++] = {Act::SET8, "8 saat yaz"};
   g_items[g_nitems++] = needs ? Item{Act::V4_SET8, "YENI v4 + 8 saat"} : Item{Act::V4_ONLY, "YENI v4 yukle"};
   g_items[g_nitems++] = {Act::ROLLBACK, "ESKI v3 surum"};
+  // Sayac sifirlama yalniz v4 firmware ile calisir (GPREGRET istegini v4 okur)
+  if (g_app.valid && g_app.major == 1 && g_app.minor >= 4) g_items[g_nitems++] = {Act::COUNTER0, "SAYAC SIFIRLA"};
 #if TEST_IMAGES
   if (g_variant == 0) {
     g_items[g_nitems++] = {Act::T_GUARD, "TEST gozcu"};
@@ -368,6 +370,31 @@ static void do_action(Act act) {
 
   if (act == Act::SET8) {
     finish_config(t, bak, "set8");
+    return;
+  }
+  if (act == Act::COUNTER0) {
+    // v4, acilista GPREGRET==0xA5 gorurse darbe sayacini sifirlar (acilista SW3'e basmakla ayni) ve GPREGRET'i temizler.
+    const uint32_t GPREGRET = 0x4000051C;
+    uint32_t v = 0;
+    if (!t.poke32(GPREGRET, 0xA5) || !t.peek32(GPREGRET, v) || (v & 0xFF) != 0xA5) {
+      t.finish(false);
+      message(TFT_RED, "HATA", "Komut yazilamadi", "Sayac sifirlanmadi");
+      return;
+    }
+    t.finish(true);  // cihaz yeniden baslar
+    delay(2500);     // v4 acilisi: istegi okuyup temizler
+    NrfTarget t2;
+    NrfInfo i2;
+    bool ok = t2.connect(i2);
+    uint32_t g = 0xFFFFFFFF;
+    if (ok) ok = t2.peek32(GPREGRET, g);
+    t2.finish(false);
+    log_line(g_eui, "counter0", 0, 0);
+    if (ok && (g & 0xFF) == 0) {
+      message(TFT_GREEN, "TAMAM", g_eui, "Sayac sifirlandi", "(cihaz onayladi)", "Cihazi cikarin");
+    } else {
+      message(TFT_ORANGE, "EMIN DEGIL", "Komut yazildi ama", "cihaz onaylamadi.", "Sayaci TTN'den", "kontrol edin");
+    }
     return;
   }
 

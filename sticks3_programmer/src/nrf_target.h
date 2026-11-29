@@ -22,6 +22,9 @@ class NrfTarget : public wf::Target {
   bool read(uint32_t addr, uint8_t *buf, size_t n) override;
   bool erase_page(uint32_t addr) override;
   bool write_words(uint32_t addr, const uint8_t *data, size_t n) override;
+  // Tek kelime bellek/register erisimi (RAM, GPREGRET gibi). Flash icin write_words kullanin.
+  bool peek32(uint32_t addr, uint32_t &v);
+  bool poke32(uint32_t addr, uint32_t v);
 
  private:
   bool mem_read32(uint32_t addr, uint32_t &v);
