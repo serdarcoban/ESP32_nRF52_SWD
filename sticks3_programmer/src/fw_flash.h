@@ -16,6 +16,14 @@ constexpr uint32_t AREA_END = 0x2D000;     // burasi ve sonrasi (ayar sayfasi) d
 constexpr uint32_t APP_MAX = AREA_END - APP_ADDR;           // 151552 bayt
 constexpr uint32_t APP_MAGIC = 0x96f3b83du;                 // MCUboot imaj basligi
 
+// Ilerleme bildirimi (ekrandaki cubuk icin). done/total: o asamanin icinde.
+enum Stage : int { ST_BACKUP = 0, ST_WRITE = 1, ST_VERIFY = 2, ST_RESTORE = 3 };
+class Progress {
+ public:
+  virtual ~Progress() {}
+  virtual void step(int stage, uint32_t done, uint32_t total) = 0;
+};
+
 struct Images {
   const char *name;
   const uint8_t *boot;
@@ -136,16 +144,20 @@ inline bool page_matches_ref(const uint8_t *page, const Images &ref, uint32_t ad
 }
 
 // 0 .. AREA_END arasini (+ ayar sayfasi, bilgi icin) sayfa sayfa yedekler.
-inline bool backup_area(wf::Target &t, Store &s, const char *eui, const Images &ref) {
+inline bool backup_area(wf::Target &t, Store &s, const char *eui, const Images &ref, Progress *pr = nullptr) {
   static uint8_t page[PAGE];
   if (!s.begin_write(eui, ref_id_of(ref))) return false;
+  const uint32_t total = AREA_END / PAGE + 1;
   for (uint32_t a = 0; a <= AREA_END; a += PAGE) {  // AREA_END dahil: ayar sayfasi da yedege girer
+    if (pr) pr->step(ST_BACKUP, a / PAGE, total);
     if (!read_stable(t, a, page)) return false;
     if (page_blank(page)) continue;
     bool ok = (a < AREA_END && page_matches_ref(page, ref, a)) ? s.write_ref(a) : s.write_page(a, page);
     if (!ok) return false;
   }
-  return s.end_write();
+  bool ok = s.end_write();
+  if (ok && pr) pr->step(ST_BACKUP, total, total);
+  return ok;
 }
 
 // data'daki 0xFFFFFFFF olmayan kelime dizilerini yazar (n 4'un kati olmali; cagiran doldurur).
@@ -164,9 +176,12 @@ inline bool write_runs(wf::Target &t, uint32_t addr, const uint8_t *data, size_t
   return true;
 }
 
-inline bool erase_area(wf::Target &t) {
-  for (uint32_t a = 0; a < AREA_END; a += PAGE)
+// Silme; pr verilirse silinen sayfa sayisini (0..45) ST_WRITE/ST_RESTORE icinde bildirir.
+inline bool erase_area(wf::Target &t, Progress *pr = nullptr, int stage = ST_WRITE, uint32_t total = 0) {
+  for (uint32_t a = 0; a < AREA_END; a += PAGE) {
+    if (pr) pr->step(stage, a / PAGE, total ? total : AREA_END / PAGE);
     if (!t.erase_page(a)) return false;
+  }
   return true;
 }
 
@@ -179,8 +194,9 @@ inline bool read_equals(wf::Target &t, uint32_t addr, const std::function<bool(c
   return false;
 }
 
-inline bool verify_area(wf::Target &t, const Images &im) {
+inline bool verify_area(wf::Target &t, const Images &im, Progress *pr = nullptr) {
   for (uint32_t a = 0; a < AREA_END; a += PAGE) {
+    if (pr) pr->step(ST_VERIFY, a / PAGE, AREA_END / PAGE);
     bool ok = read_equals(t, a, [&](const uint8_t *page) {
       for (uint32_t i = 0; i < PAGE; i++)
         if (page[i] != expected_byte(im, a + i)) return false;
@@ -192,18 +208,20 @@ inline bool verify_area(wf::Target &t, const Images &im) {
 }
 
 // Geri yukleme: yedekteki sayfalari yazar; ayar sayfasi (>= AREA_END) YAZILMAZ ve silinmez.
-inline bool restore_area(wf::Target &t, Store &s, const Images &ref) {
+inline bool restore_area(wf::Target &t, Store &s, const Images &ref, Progress *pr = nullptr) {
   static uint8_t page[PAGE], refpage[PAGE];
   uint32_t stored_ref = 0;
   if (!s.begin_read(stored_ref)) return false;
   bool ref_ok = (stored_ref == ref_id_of(ref));
   s.end_read();
-  if (!erase_area(t)) return false;
+  // Geri yukleme ilerlemesi: 45 silme + (en cok) 45 yazma = 90 adim
+  if (!erase_area(t, pr, ST_RESTORE, 2 * (AREA_END / PAGE))) return false;
   if (!s.begin_read(stored_ref)) return false;
   uint32_t a;
   bool is_ref = false, ok = true;
   while (ok && s.next_page(a, page, is_ref)) {
     if (a >= AREA_END) continue;
+    if (pr) pr->step(ST_RESTORE, AREA_END / PAGE + a / PAGE, 2 * (AREA_END / PAGE));
     if (is_ref) {
       if (!ref_ok) { ok = false; break; }  // baska referansla alinmis yedek: guvenme
       for (uint32_t i = 0; i < PAGE; i++) page[i] = expected_byte(ref, a + i);
@@ -231,13 +249,23 @@ inline bool restore_area(wf::Target &t, Store &s, const Images &ref) {
   return ok;
 }
 
-inline bool program(wf::Target &t, const Images &im) {
+inline bool program(wf::Target &t, const Images &im, Progress *pr = nullptr) {
   static uint8_t pad[PAGE];
-  if (!erase_area(t)) return false;
+  // ST_WRITE adimlari: 45 silme + imaj sayfalari (4 KB'lik parcalar)
+  const uint32_t erase_n = AREA_END / PAGE;
+  const uint32_t img_n = (uint32_t)((im.boot_len + PAGE - 1) / PAGE + (im.app_len + PAGE - 1) / PAGE);
+  const uint32_t total = erase_n + img_n;
+  uint32_t done = erase_n;
+  if (!erase_area(t, pr, ST_WRITE, total)) return false;
   // 4 bayta hizala (sondaki kelime icin 0xFF dolgusu)
   auto write_img = [&](uint32_t base, const uint8_t *d, size_t len) -> bool {
     size_t whole = len & ~(size_t)3;
-    if (whole && !write_runs(t, base, d, whole)) return false;
+    for (size_t off = 0; off < whole; off += PAGE) {
+      size_t n = whole - off < PAGE ? whole - off : PAGE;
+      if (pr) pr->step(ST_WRITE, done, total);
+      if (!write_runs(t, base + off, d + off, n)) return false;
+      done++;
+    }
     if (len != whole) {
       memset(pad, 0xFF, 4);
       memcpy(pad, d + whole, len - whole);
@@ -247,21 +275,23 @@ inline bool program(wf::Target &t, const Images &im) {
   };
   if (!write_img(BOOT_ADDR, im.boot, im.boot_len)) return false;
   if (!write_img(APP_ADDR, im.app, im.app_len)) return false;
-  return verify_area(t, im);
+  if (pr) pr->step(ST_WRITE, total, total);
+  return verify_area(t, im, pr);
 }
 
 // Ayar sayfasi onceden dogrulanmis olmali. Basarisizsa yedekten eski firmware geri yazilir.
 // ref: cihazdaki beklenen eski firmware (yedeklerde yer tasarrufu icin), ornegin gomulu "old" imaji.
-inline Result update(wf::Target &t, Store &s, const Images &im, const char *eui, const Images &ref) {
+inline Result update(wf::Target &t, Store &s, const Images &im, const char *eui, const Images &ref,
+                     Progress *pr = nullptr) {
   if (!image_ok(im) || !image_ok(ref)) return Result::BACKUP_FAILED;  // gomulu imaj bozuk: cihaza dokunma
   if (!s.free_ok()) return Result::STORE_FULL;
-  if (!backup_area(t, s, eui, ref)) return Result::BACKUP_FAILED;
+  if (!backup_area(t, s, eui, ref, pr)) return Result::BACKUP_FAILED;
 
   for (int attempt = 0; attempt < 3; attempt++)
-    if (program(t, im)) return Result::OK;
+    if (program(t, im, pr)) return Result::OK;
 
   for (int attempt = 0; attempt < 3; attempt++)
-    if (restore_area(t, s, ref)) return Result::WRITE_FAILED_RESTORED;
+    if (restore_area(t, s, ref, pr)) return Result::WRITE_FAILED_RESTORED;
   return Result::WRITE_FAILED_CRITICAL;
 }
 

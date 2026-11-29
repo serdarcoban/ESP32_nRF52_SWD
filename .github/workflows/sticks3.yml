@@ -17,6 +17,18 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -I../src fw_test.cpp -o fw_test
           ./fw_test ../images
+      - name: Host tests (ekran metinleri 20x8)
+        working-directory: sticks3_programmer/test
+        run: |
+          g++ -std=c++17 -Wall -Wextra -I../src screens_test.cpp -o screens_test
+          ./screens_test
+      - name: Host tests (ZIP uretimi, unzip ve python ile dogrulama)
+        working-directory: sticks3_programmer/test
+        run: |
+          g++ -std=c++17 -Wall -Wextra -I../src zip_test.cpp -o zip_test
+          ./zip_test /tmp/t.zip
+          unzip -t /tmp/t.zip
+          python3 -I -c "import zipfile; z=zipfile.ZipFile('/tmp/t.zip'); assert z.testzip() is None; assert len(z.infolist())==4"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

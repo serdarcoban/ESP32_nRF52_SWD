@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <array>
 #include <functional>
 #include <string>
 #include <vector>
@@ -309,6 +310,49 @@ int main(int argc, char **argv) {
     CHECK(fw::update(m, st, kgi, "e", kgi) == fw::Result::OK, "v4 -> eski yazildi");
     CHECK(st.full_pages() >= 10, "referanstan farkli sayfalar tam saklandi");
     CHECK(area_equals(m, kgi) && cfg_same(m, ref), "sonuc dogru");
+  }
+
+  printf("== ilerleme bildirimi: asama sirasi, artan sayaclar, sonda tamam\n");
+  {
+    struct Rec : fw::Progress {
+      std::vector<std::array<uint32_t, 3>> ev;
+      void step(int st, uint32_t d, uint32_t t) override { ev.push_back({(uint32_t)st, d, t}); }
+    } rec;
+    Mock m; preload(m, kgi, 0x1C); MemStore st;
+    CHECK(fw::update(m, st, v4i, "e", kgi, &rec) == fw::Result::OK, "ilerlemeli yazma basarili");
+    bool order = true, bounded = true;
+    uint32_t last_stage = 0, last_done = 0;
+    for (auto &e : rec.ev) {
+      if (e[0] < last_stage) order = false;
+      if (e[0] == last_stage && e[1] < last_done) order = false;
+      if (e[1] > e[2]) bounded = false;
+      if (e[0] != last_stage) last_done = 0;
+      last_stage = e[0];
+      last_done = e[1];
+    }
+    CHECK(order, "asamalar sirali (yedek, yazma, dogrulama), sayaclar geri gitmez");
+    CHECK(bounded, "done <= total");
+    CHECK(!rec.ev.empty() && rec.ev.front()[0] == fw::ST_BACKUP, "ilk asama yedek");
+    bool saw_write_end = false, saw_verify = false;
+    for (auto &e : rec.ev) {
+      if (e[0] == fw::ST_WRITE && e[1] == e[2]) saw_write_end = true;
+      if (e[0] == fw::ST_VERIFY) saw_verify = true;
+    }
+    CHECK(saw_write_end && saw_verify, "yazma sonu ve dogrulama bildirildi");
+  }
+  printf("== ilerleme: yazma hatasinda geri yukleme asamasi bildirilir\n");
+  {
+    struct Rec : fw::Progress {
+      bool restore = false;
+      uint32_t maxd = 0, maxt = 0;
+      void step(int st, uint32_t d, uint32_t t) override { if (st == fw::ST_RESTORE) { restore = true; if (d > maxd) maxd = d; maxt = t; } }
+    } rec;
+    Mock m; preload(m, kgi, 0x1D); MemStore st;
+    int n = 0;
+    m.fail_write = [&](uint32_t a, const uint8_t *, size_t) { return a >= fw::APP_ADDR && ++n <= 3; };
+    fw::Result r = fw::update(m, st, v4i, "e", kgi, &rec);
+    CHECK(r == fw::Result::WRITE_FAILED_RESTORED || r == fw::Result::OK, "hata sonrasi sonuc beklenen");
+    if (r == fw::Result::WRITE_FAILED_RESTORED) CHECK(rec.restore && rec.maxd <= rec.maxt, "geri yukleme ilerlemesi sinirlar icinde");
   }
 
   printf("\n%d gecti, %d basarisiz\n", g_pass, g_fail);
