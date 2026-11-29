@@ -13,8 +13,8 @@ Eski `ESP32_nRF52_SWD` aracından (Aaron Christophel, GPL-3.0) SWD sürücüsü 
 2. Ekranda EUI, cihazdaki firmware sürümü (`FW 1.0.0`) ve mevcut rapor aralığı görünür. EUI cihazın etiketiyle aynı olmalı.
 3. **B**: menüde sonraki seçenek, **A**: seç. Seçenekler (yazma sürümünde):
    * `8 saat yaz`: yalnızca ayar sayfasındaki `report_interval`.
-   * `v4 + 8 saat`: firmware v4'ü yazar, sonra 8 saati yazar. Ayar sayfasına (EUI, AppKey) dokunmaz.
-   * `ESKI surum (1.0)`: bilinen çalışan firmware'e (Daniel dist_9) geri döner.
+   * `YENI v4 + 8 saat`: firmware v4'ü (imaj 1.4.0) yazar, sonra 8 saati yazar. Ayar sayfasına (EUI, AppKey) dokunmaz.
+   * `ESKI v3 surum`: bilinen çalışan firmware'e (Daniel dist_9, imaj başlığında 1.0.0, payload v3) geri döner.
    * Test sürümünde ek olarak `TEST gozcu` ve `TEST watchdog` (yalnızca yedek cihazlar!).
 4. Onay ekranında **A**: evet, **B**: iptal.
 5. Yazma + geri okuma doğrulaması başarılıysa "TAMAM" yazar, cihaz yeni firmware ile yeniden başlar. Cihazı çıkarın.

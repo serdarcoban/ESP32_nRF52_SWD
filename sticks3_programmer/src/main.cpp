@@ -193,8 +193,8 @@ static void build_menu() {
 #if WRITE_ENABLED
   bool needs = (g_status == cfg::Status::NEEDS_UPDATE);
   if (needs) g_items[g_nitems++] = {Act::SET8, "8 saat yaz"};
-  g_items[g_nitems++] = needs ? Item{Act::V4_SET8, "v4 + 8 saat"} : Item{Act::V4_ONLY, "v4 yukle"};
-  g_items[g_nitems++] = {Act::ROLLBACK, "ESKI surum (1.0)"};
+  g_items[g_nitems++] = needs ? Item{Act::V4_SET8, "YENI v4 + 8 saat"} : Item{Act::V4_ONLY, "YENI v4 yukle"};
+  g_items[g_nitems++] = {Act::ROLLBACK, "ESKI v3 surum"};
 #if TEST_IMAGES
   if (g_variant == 0) {
     g_items[g_nitems++] = {Act::T_GUARD, "TEST gozcu"};
@@ -204,11 +204,19 @@ static void build_menu() {
 #endif
 }
 
+// Imaj basligi 1.0.0 = Daniel'in v3'u (payload v3), 1.4.0 = yeni v4
+static const char *fw_tag() {
+  if (!g_app.valid) return "?";
+  if (g_app.major == 1 && g_app.minor == 0) return "v3";
+  if (g_app.major == 1 && g_app.minor == 4) return "v4";
+  return "?";
+}
+
 static void screen_menu() {
   char l2[48], l3[64];
-  if (g_app.valid) snprintf(l2, sizeof l2, "FW %u.%u.%u rapor:%u", g_app.major, g_app.minor, (unsigned)g_app.rev,
-                            g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report);
-  else snprintf(l2, sizeof l2, "FW yok rapor:%u", g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report);
+  unsigned rep = g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report;
+  if (g_app.valid) snprintf(l2, sizeof l2, "FW %u.%u.%u %s rapor:%u", g_app.major, g_app.minor, (unsigned)g_app.rev, fw_tag(), rep);
+  else snprintf(l2, sizeof l2, "FW yok rapor:%u", rep);
   snprintf(l3, sizeof l3, "%d/%d %s", g_sel + 1, g_nitems, g_items[g_sel].label);
   show(TFT_CYAN, g_eui, l2, l3, "", "A: SEC", "B: sonraki");
   state = State::MENU;
