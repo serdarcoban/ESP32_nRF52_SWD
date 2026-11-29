@@ -205,7 +205,7 @@ static void build_menu() {
 }
 
 static void screen_menu() {
-  char l2[24], l3[24];
+  char l2[48], l3[64];
   if (g_app.valid) snprintf(l2, sizeof l2, "FW %u.%u.%u rapor:%u", g_app.major, g_app.minor, (unsigned)g_app.rev,
                             g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report);
   else snprintf(l2, sizeof l2, "FW yok rapor:%u", g_old_report == cfg::BLANK ? 1u : (unsigned)g_old_report);
