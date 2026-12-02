@@ -49,6 +49,20 @@ StickS3 üst başlık (2×8, dişi). Pin numaraları M5Stack belgesine göre:
 
 Bağlamadığınız şeyler: cihaz VCC'si (J1 pin 5), StickS3'ün 5V/EXT_5V/3V3 pinleri. Cihaz kendi pilinden çalışır.
 
+### Yedek kartlar (2×4 delik bloğu, JST-SH takılı değil)
+
+Daniel'in eski ESP32 aracıyla kullandığı yöntemle aynı delikler; dupont pini deliğe lehimsiz oturur. Delik sırası (bloğun tek bir satırı, 4 delik):
+
+| Kart deliği | Sinyal | StickS3 başlığı |
+|---|---|---|
+| 1 | SWDIO | pin 4 (G4) |
+| 2 | GND | pin 1 (GND) |
+| 3 | SWCLK | pin 2 (G5) |
+| 4 | VCC | **bağlanmaz** (kartın kendi pili takılı olmalı) |
+
+Kaynak: eski araçta `swd_data_pin 19` → delik 1, GND → delik 2, `swd_clock_pin 21` → delik 3, 3V3 → delik 4.
+Bağlamadan önce doğrulayın: delik 2 pil yuvasının − ucuyla, delik 4 + ucuyla bip vermeli. Tutmuyorsa numaralama tersten gidiyordur, bağlamayın.
+
 **J1 pin sırası multimetreyle doğrulanmadan bağlamayın:** pil yuvasının − ucu ile sürekli bip veren J1 pini GND'dir
 (6. pin olmalı), + ucuyla bip veren VCC'dir (5. pin), GND'nin VCC'ye göre öbür tarafındaki iki pin sırayla SWDIO ve SWCLK.
 
